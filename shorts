@@ -1,0 +1,345 @@
+"""Miza AI - all-in-one file.
+topic -> script (Anthropic) -> voice (edge-tts) -> stock clips (Pexels) -> captions -> 1080x1920 MP4 (FFmpeg)
+
+SETUP:
+  1. Install FFmpeg (Ubuntu: sudo apt install ffmpeg fonts-dejavu | Mac: brew install ffmpeg)
+  2. pip install fastapi uvicorn requests edge-tts python-dotenv pydantic
+  3. Create .env next to this file:
+       ANTHROPIC_API_KEY=your_key
+       PEXELS_API_KEY=your_free_pexels_key
+  4. Run:  python miza.py   then open http://localhost:8000
+"""
+import os, json, sqlite3, hashlib, secrets, asyncio, subprocess, uuid, shutil, time
+from pathlib import Path
+import requests, edge_tts
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Header, BackgroundTasks
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+load_dotenv()
+ANTHROPIC_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+PEXELS_KEY = os.getenv("PEXELS_API_KEY", "")
+MODEL = os.getenv("LLM_MODEL", "claude-sonnet-5-5")
+FREE_CREDITS, VIDEO_COST = 100, 9
+
+BASE = Path(__file__).parent
+OUT, TMP = BASE / "outputs", BASE / "tmp"
+OUT.mkdir(exist_ok=True); TMP.mkdir(exist_ok=True)
+DB = BASE / "miza.db"
+
+VOICES = {
+    "en-male": "en-US-AndrewNeural", "en-female": "en-US-AvaNeural",
+    "hi-male": "hi-IN-MadhurNeural", "hi-female": "hi-IN-SwaraNeural",
+}
+LANGS = {"en": "English", "hi": "Hindi (Devanagari script)", "hinglish": "Hinglish (Hindi in Roman script)"}
+
+app = FastAPI(title="Miza AI")
+
+
+def db():
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+    return c
+
+
+with db() as c:
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT UNIQUE, salt TEXT, pw TEXT, credits INTEGER, token TEXT);
+    CREATE TABLE IF NOT EXISTS videos(id TEXT PRIMARY KEY, user_id INTEGER, topic TEXT, title TEXT, status TEXT, error TEXT, created REAL);
+    """)
+
+
+def hash_pw(pw, salt): return hashlib.pbkdf2_hmac("sha256", pw.encode(), salt.encode(), 120_000).hex()
+
+
+def current_user(authorization: str = Header("")):
+    token = authorization.replace("Bearer ", "")
+    with db() as c:
+        u = c.execute("SELECT * FROM users WHERE token=?", (token,)).fetchone()
+    if not u: raise HTTPException(401, "Please log in")
+    return u
+
+
+class Auth(BaseModel):
+    email: str
+    password: str
+
+
+class Gen(BaseModel):
+    topic: str
+    language: str = "en"
+    voice: str = "en-male"
+
+
+@app.post("/api/signup")
+def signup(a: Auth):
+    if len(a.password) < 6: raise HTTPException(400, "Password needs 6+ characters")
+    salt, token = secrets.token_hex(8), secrets.token_hex(24)
+    try:
+        with db() as c:
+            c.execute("INSERT INTO users(email,salt,pw,credits,token) VALUES(?,?,?,?,?)",
+                      (a.email.lower().strip(), salt, hash_pw(a.password, salt), FREE_CREDITS, token))
+    except sqlite3.IntegrityError:
+        raise HTTPException(400, "Email already registered")
+    return {"token": token, "credits": FREE_CREDITS}
+
+
+@app.post("/api/login")
+def login(a: Auth):
+    with db() as c:
+        u = c.execute("SELECT * FROM users WHERE email=?", (a.email.lower().strip(),)).fetchone()
+        if not u or hash_pw(a.password, u["salt"]) != u["pw"]: raise HTTPException(401, "Wrong email or password")
+        token = secrets.token_hex(24)
+        c.execute("UPDATE users SET token=? WHERE id=?", (token, u["id"]))
+    return {"token": token, "credits": u["credits"]}
+
+
+@app.get("/api/me")
+def me(authorization: str = Header("")):
+    u = current_user(authorization)
+    return {"email": u["email"], "credits": u["credits"], "cost": VIDEO_COST}
+
+
+@app.post("/api/videos")
+def create(g: Gen, bg: BackgroundTasks, authorization: str = Header("")):
+    u = current_user(authorization)
+    if not ANTHROPIC_KEY or not PEXELS_KEY: raise HTTPException(500, "Server is missing ANTHROPIC_API_KEY or PEXELS_API_KEY")
+    if not g.topic.strip(): raise HTTPException(400, "Enter a topic")
+    vid = uuid.uuid4().hex[:12]
+    with db() as c:
+        # atomic deduction: fails if credits are too low
+        r = c.execute("UPDATE users SET credits=credits-? WHERE id=? AND credits>=?", (VIDEO_COST, u["id"], VIDEO_COST))
+        if r.rowcount == 0: raise HTTPException(402, f"Not enough credits (need {VIDEO_COST})")
+        c.execute("INSERT INTO videos VALUES(?,?,?,?,?,?,?)", (vid, u["id"], g.topic.strip(), "", "queued", "", time.time()))
+    bg.add_task(run_job, vid, u["id"], g)
+    return {"id": vid}
+
+
+@app.get("/api/videos")
+def list_videos(authorization: str = Header("")):
+    u = current_user(authorization)
+    with db() as c:
+        rows = c.execute("SELECT id,topic,title,status,error FROM videos WHERE user_id=? ORDER BY created DESC LIMIT 30", (u["id"],)).fetchall()
+        credits = c.execute("SELECT credits FROM users WHERE id=?", (u["id"],)).fetchone()["credits"]
+    return {"credits": credits, "videos": [dict(r) for r in rows]}
+
+
+# ---------------- pipeline ----------------
+def set_status(vid, status, **kw):
+    with db() as c:
+        c.execute("UPDATE videos SET status=?, title=COALESCE(?,title), error=COALESCE(?,error) WHERE id=?",
+                  (status, kw.get("title"), kw.get("error"), vid))
+
+
+def write_script(topic, language):
+    prompt = f"""Write a YouTube Shorts script (35-45 seconds spoken, about 90-110 words) on: "{topic}".
+Language: {LANGS.get(language, 'English')}.
+Open with a strong hook in the first sentence. Split into 6-8 scenes.
+Return ONLY JSON: {{"title": str, "scenes": [{{"text": "narration for this scene", "keywords": "2-3 English words to search stock video"}}]}}"""
+    r = requests.post("https://api.anthropic.com/v1/messages", timeout=90,
+                      headers={"x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+                      json={"model": MODEL, "max_tokens": 1500, "messages": [{"role": "user", "content": prompt}]})
+    r.raise_for_status()
+    text = r.json()["content"][0]["text"].strip().strip("`")
+    text = text[text.find("{"): text.rfind("}") + 1]
+    return json.loads(text)
+
+
+def fetch_clip(keywords, dest):
+    r = requests.get("https://api.pexels.com/videos/search", timeout=30, headers={"Authorization": PEXELS_KEY},
+                     params={"query": keywords, "orientation": "portrait", "per_page": 8})
+    r.raise_for_status()
+    vids = r.json().get("videos", [])
+    if not vids:  # fall back to a generic query so a scene never fails
+        r = requests.get("https://api.pexels.com/videos/search", timeout=30, headers={"Authorization": PEXELS_KEY},
+                         params={"query": "abstract background", "orientation": "portrait", "per_page": 8})
+        vids = r.json().get("videos", [])
+    pick = secrets.choice(vids[:5])
+    files = [f for f in pick["video_files"] if f.get("file_type") == "video/mp4"]
+    files.sort(key=lambda f: abs((f.get("height") or 0) - 1920))
+    with requests.get(files[0]["link"], stream=True, timeout=120) as s, open(dest, "wb") as f:
+        shutil.copyfileobj(s.raw, f)
+
+
+def duration(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                         capture_output=True, text=True, check=True).stdout
+    return float(out.strip())
+
+
+def ts(t):
+    h, m, s = int(t // 3600), int(t % 3600 // 60), t % 60
+    return f"{h}:{m:02d}:{s:05.2f}"
+
+
+def make_ass(text, dur, path):
+    words = text.split()
+    chunks = [" ".join(words[i:i + 3]) for i in range(0, len(words), 3)] or [text]
+    weights = [max(len(c), 1) for c in chunks]
+    head = ("[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\n\n[V4+ Styles]\n"
+            "Format: Name,Fontname,Fontsize,PrimaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding\n"
+            "Style: Default,DejaVu Sans,86,&H00FFFFFF,&H00000000,&H64000000,1,0,0,0,100,100,0,0,1,7,2,2,60,60,520,1\n\n"
+            "[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n")
+    t, lines = 0.0, []
+    for c, w in zip(chunks, weights):
+        d = dur * w / sum(weights)
+        lines.append(f"Dialogue: 0,{ts(t)},{ts(t + d)},Default,,0,0,0,,{c.upper()}")
+        t += d
+    Path(path).write_text(head + "\n".join(lines), encoding="utf-8")
+
+
+def ffmpeg(*args, cwd):
+    p = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *args], cwd=cwd, capture_output=True, text=True)
+    if p.returncode: raise RuntimeError(p.stderr[-400:])
+
+
+def run_job(vid, user_id, g: Gen):
+    work = TMP / vid; work.mkdir(exist_ok=True)
+    try:
+        set_status(vid, "writing script")
+        script = write_script(g.topic, g.language)
+        set_status(vid, "voice + visuals", title=script.get("title", g.topic))
+        voice = VOICES.get(g.voice, VOICES["en-male"])
+        parts = []
+        for i, sc in enumerate(script["scenes"]):
+            a, clip, ass, part = f"a{i}.mp3", f"c{i}.mp4", f"s{i}.ass", f"p{i}.mp4"
+            asyncio.run(edge_tts.Communicate(sc["text"], voice).save(str(work / a)))
+            fetch_clip(sc["keywords"], work / clip)
+            dur = duration(work / a) + 0.25
+            make_ass(sc["text"], dur, work / ass)
+            set_status(vid, f"rendering scene {i + 1}/{len(script['scenes'])}")
+            ffmpeg("-stream_loop", "-1", "-i", clip, "-i", a, "-t", f"{dur:.2f}",
+                   "-vf", f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,ass={ass}",
+                   "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                   "-c:a", "aac", "-ar", "44100", "-ac", "2", part, cwd=work)
+            parts.append(part)
+        (work / "list.txt").write_text("".join(f"file '{p}'\n" for p in parts))
+        set_status(vid, "finishing")
+        ffmpeg("-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "-movflags", "+faststart", str(OUT / f"{vid}.mp4"), cwd=work)
+        set_status(vid, "done")
+    except Exception as e:
+        set_status(vid, "failed", error=str(e)[:300])
+        with db() as c:  # refund on failure
+            c.execute("UPDATE users SET credits=credits+? WHERE id=?", (VIDEO_COST, user_id))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+app.mount("/videos", StaticFiles(directory=OUT), name="videos")
+
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Miza AI</title>
+<style>
+:root{--bg:#f6f4fb;--ink:#1d1633;--mute:#6b6486;--card:#fff;--line:#e2ddef;--acc:#5b2fd6;--acc2:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#120e1f;--ink:#f1edfb;--mute:#9a93b5;--card:#1b1630;--line:#2e2750;--acc:#8b6bff;--acc2:#120e1f}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:760px;margin:0 auto;padding:32px 20px 80px}
+header{display:flex;justify-content:space-between;align-items:center;margin-bottom:28px}
+h1{font-size:28px;margin:0;letter-spacing:-.02em}
+.pill{background:var(--card);border:1px solid var(--line);padding:6px 14px;border-radius:99px;font-size:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px;margin-bottom:20px}
+input,select,textarea,button{font:inherit;color:inherit}
+input,select,textarea{width:100%;padding:11px 12px;border:1px solid var(--line);border-radius:9px;background:transparent;margin-bottom:12px}
+textarea{resize:vertical;min-height:84px}
+button{background:var(--acc);color:var(--acc2);border:0;padding:11px 20px;border-radius:9px;font-weight:600;cursor:pointer}
+button.ghost{background:transparent;color:var(--mute);border:1px solid var(--line)}
+button:disabled{opacity:.5;cursor:wait}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.row{display:flex;gap:12px}.row>*{flex:1}
+.err{color:#d6336c;min-height:22px;margin:4px 0 0}
+.vid{display:flex;gap:16px;align-items:flex-start;padding:14px 0;border-top:1px solid var(--line)}
+.vid:first-child{border-top:0}
+video{width:120px;border-radius:8px;background:#000}
+.meta{flex:1;min-width:0}.meta b{display:block}.meta span{color:var(--mute);font-size:14px}
+.hide{display:none}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Miza AI</h1><div id="top" class="pill hide"></div></header>
+
+<section id="auth" class="card">
+  <h2 style="margin-top:0">Make Shorts from a topic</h2>
+  <p style="color:var(--mute)">Sign up and get 100 free credits. Each video costs 9.</p>
+  <input id="email" type="email" placeholder="Email" autocomplete="email">
+  <input id="pw" type="password" placeholder="Password (6+ characters)" autocomplete="current-password">
+  <div class="row"><button onclick="auth('signup')">Create account</button><button class="ghost" onclick="auth('login')">Log in</button></div>
+  <p id="aerr" class="err"></p>
+</section>
+
+<section id="app" class="hide">
+  <div class="card">
+    <textarea id="topic" placeholder="What is the video about? e.g. 5 habits of highly disciplined people"></textarea>
+    <div class="row">
+      <select id="lang"><option value="en">English</option><option value="hi">Hindi</option><option value="hinglish">Hinglish</option></select>
+      <select id="voice"><option value="en-male">English male</option><option value="en-female">English female</option><option value="hi-male">Hindi male</option><option value="hi-female">Hindi female</option></select>
+    </div>
+    <button id="go" onclick="generate()">Generate video (9 credits)</button>
+    <button class="ghost" onclick="logout()">Log out</button>
+    <p id="gerr" class="err"></p>
+  </div>
+  <div class="card"><div id="list"><span style="color:var(--mute)">Your videos will appear here.</span></div></div>
+</section>
+</main>
+
+<script>
+let token = localStorage.getItem("miza_token") || "";
+const $ = id => document.getElementById(id);
+const api = async (path, opts = {}) => {
+  const r = await fetch("/api" + path, {...opts, headers: {"Content-Type": "application/json", Authorization: "Bearer " + token}});
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.detail || "Request failed");
+  return d;
+};
+async function auth(kind) {
+  $("aerr").textContent = "";
+  try {
+    const d = await api("/" + kind, {method: "POST", body: JSON.stringify({email: $("email").value, password: $("pw").value})});
+    token = d.token; localStorage.setItem("miza_token", token); boot();
+  } catch (e) { $("aerr").textContent = e.message; }
+}
+function logout() { localStorage.removeItem("miza_token"); token = ""; location.reload(); }
+async function generate() {
+  $("gerr").textContent = ""; $("go").disabled = true;
+  try {
+    await api("/videos", {method: "POST", body: JSON.stringify({topic: $("topic").value, language: $("lang").value, voice: $("voice").value})});
+    $("topic").value = ""; refresh();
+  } catch (e) { $("gerr").textContent = e.message; }
+  $("go").disabled = false;
+}
+async function refresh() {
+  try {
+    const d = await api("/videos");
+    $("top").textContent = d.credits + " credits"; $("top").classList.remove("hide");
+    if (d.videos.length) $("list").innerHTML = d.videos.map(v => `
+      <div class="vid">
+        ${v.status === "done" ? `<video src="/videos/${v.id}.mp4" controls playsinline></video>` : ""}
+        <div class="meta"><b>${esc(v.title || v.topic)}</b>
+          <span>${v.status === "done" ? `<a href="/videos/${v.id}.mp4" download>Download MP4</a>` : v.status === "failed" ? "Failed, credits refunded. " + esc(v.error) : "Working: " + esc(v.status) + "…"}</span></div>
+      </div>`).join("");
+    if (d.videos.some(v => !["done", "failed"].includes(v.status))) setTimeout(refresh, 3000);
+  } catch (e) { if (e.message.includes("log in")) logout(); }
+}
+const esc = s => String(s || "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+function boot() { if (!token) return; $("auth").classList.add("hide"); $("app").classList.remove("hide"); refresh(); }
+boot();
+</script>
+</body>
+</html>
+"""
+
+
+@app.get("/")
+def index(): return HTMLResponse(PAGE)
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
